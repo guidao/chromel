@@ -358,7 +358,9 @@ By default this is nil because Chromel shows the browser tab line instead
              (select-window chromel--window)))
           ("ime-toggle"
            (when (fboundp 'chromel-ime-toggle)
-             (chromel-ime-toggle)))
+             (condition-case err
+                 (chromel-ime-toggle)
+               (user-error (message "Chromel IME: %s" (error-message-string err))))))
           ("ime-key"
            (when (fboundp 'chromel-ime--handle-key)
              (chromel-ime--handle-key (json-parse-string value :object-type 'plist))))

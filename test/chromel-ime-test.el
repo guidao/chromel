@@ -213,6 +213,28 @@
           (chromel-ime--handle-cancel)
           (should-not ascii))))))
 
+(ert-deftest chromel-ime-missing-rime-event-does-not-abort-event-pump ()
+  "An `ime-toggle' event without `emacs-rime' reports a message instead of signaling."
+  (let ((chromel--pages (make-hash-table :test #'eql))
+        (chromel--tabs nil)
+        (chromel--session-inhibit t)
+        (chromel-ime-default-input-method "rime")
+        reported)
+    (with-temp-buffer
+      (chromel-mode)
+      (setq chromel--id 18)
+      (puthash 18 (current-buffer) chromel--pages)
+      (cl-letf (((symbol-function 'require)
+                 (lambda (feat &optional _file noerror)
+                   (if (eq feat 'rime)
+                       (unless noerror (error "Missing rime"))
+                     t)))
+                ((symbol-function 'message)
+                 (lambda (fmt &rest args) (setq reported (apply #'format fmt args)))))
+        (chromel--handle-event '(:id 18 :type "ime-toggle" :value ""))
+        (should-not chromel-ime--enabled)
+        (should (string-match-p "emacs-rime" (or reported "")))))))
+
 (provide 'chromel-ime-test)
 
 ;;; chromel-ime-test.el ends here
