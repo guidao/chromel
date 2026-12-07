@@ -89,6 +89,7 @@ try:
                                  ("scroll-ready", "gui-hold.el"),
                                  ("scroll-modal-ready", "gui-scroll-modal.el"),
                                  ("chromel-emacs-restored", "gui-escape.el"),
+                                 ("chromel-emacs-restored", "gui-ime.el"),
                                  ("chromel-emacs-restored", "gui-clipboard.el"),
                                  ("features-ready", "gui-features.el"),
                                  ("chromel-emacs-restored", "gui-keymap.el"),

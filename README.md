@@ -115,6 +115,7 @@ EMACS_INCLUDE_DIR=/path/to/emacs/include ./scripts/build.sh
 | `x` | 关闭当前网页，并切到下一个网页；最后一个关闭后返回普通 buffer |
 | `X` | 恢复最近关闭的网页，放回关闭时的标签位置并选中 |
 | `C-c w t` / `M-x chromel-tab-line-toggle` | 开关浏览器顶部标签栏 |
+| `C-\` / `C-c w i` / `M-x chromel-ime-toggle` | 开关网页原位 Emacs 输入法（`emacs-rime`，候选词显示在 minibuffer） |
 | `C-c w R` / `M-x chromel-restore-session` | 恢复上一次运行保存的会话 |
 | `C-c w S` / `M-x chromel-save-session` | 立即保存当前会话 |
 | `i` / `RET` / `C-c C-i` | 聚焦网页 |

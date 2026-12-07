@@ -47,6 +47,11 @@ struct Page {
   char physicalKey = 0, scrollKey = 0;
   std::string scrollFrame;
   bool scrollHeld = false;
+  bool imeEnabled = false;
+  bool imeComposing = false;
+  uint64_t imeSeq = 0;
+  uint64_t imeAckSeq = 0;
+  bool imeShiftTapCandidate = false;
 };
 std::map<int, std::shared_ptr<Page>> pages;
 std::map<int, CefRefPtr<CefBrowser>> browsers;
@@ -70,8 +75,15 @@ std::unique_ptr<ChromelHostWakeup> hostWakeup;
 int nextId = 1;
 std::string profilePath;
 bool testMode = false;
+bool forwardingImeKey = false;
 char handlingEventKey;
 IMP originalSendEvent;
+
+struct ScopedForwardImeKey {
+  bool prev;
+  ScopedForwardImeKey() : prev(forwardingImeKey) { forwardingImeKey = true; }
+  ~ScopedForwardImeKey() { forwardingImeKey = prev; }
+};
 
 // Chromium initializes as if it owned main(), resetting process signal
 // dispositions.  Emacs relies on SIGALRM and friends for its own event loop.
@@ -139,6 +151,37 @@ bool ownsFocus(const std::shared_ptr<Page>& page) {
   return [responder isKindOfClass:NSView.class] &&
     [(NSView*)responder isDescendantOf:page->container];
 }
+bool inEditableField(const std::shared_ptr<Page>& page) {
+  if (!page->browser) return false;
+  auto frame = page->browser->GetFocusedFrame();
+  if (!frame || !frame->IsValid()) return false;
+  return page->inputControl && page->inputFrame == frame->GetIdentifier().ToString();
+}
+id<NSTextInputClient> imeClient(const std::shared_ptr<Page>& page) {
+  NSResponder* responder = page->container.window.firstResponder;
+  if ([responder isKindOfClass:NSView.class] &&
+      [(NSView*)responder isDescendantOf:page->container] &&
+      [responder conformsToProtocol:@protocol(NSTextInputClient)])
+    return (id<NSTextInputClient>)responder;
+  return nil;
+}
+void clearImeMarkedText(const std::shared_ptr<Page>& page) {
+  if (id<NSTextInputClient> client = imeClient(page)) {
+    if ([client hasMarkedText]) {
+      [client setMarkedText:@"" selectedRange:NSMakeRange(0, 0)
+           replacementRange:NSMakeRange(NSNotFound, 0)];
+      [client unmarkText];
+    }
+  }
+}
+void cancelImeComposition(const std::shared_ptr<Page>& page, bool notify) {
+  const bool hadActive = page->imeComposing || page->imeSeq > page->imeAckSeq;
+  clearImeMarkedText(page);
+  page->imeComposing = false;
+  page->imeAckSeq = page->imeSeq;
+  page->imeShiftTapCandidate = false;
+  if (notify && hadActive) emit(page->id, @"ime-cancel");
+}
 void stopScroll(const std::shared_ptr<Page>& page, bool cancel = true) {
   if (page->browser && !page->scrollFrame.empty()) {
     auto frame = page->browser->GetFrameByIdentifier(page->scrollFrame);
@@ -173,6 +216,7 @@ void scrollPage(const std::shared_ptr<Page>& page, CefRefPtr<CefFrame> frame,
 }
 void unfocus(const std::shared_ptr<Page>& page) {
   stopScroll(page);
+  cancelImeComposition(page, true);
   if (ownsFocus(page)) {
     if (page->browser) page->browser->GetHost()->SetFocus(false);
     NSWindow* window = page->container.window;
@@ -295,8 +339,10 @@ class Client final : public CefClient,
     if (source == PID_RENDERER && message->GetName() == "chromel.input-focus") {
       auto found = pages.find(id_);
       if (found != pages.end() && !found->second->closing && frame) {
+        const bool editable = message->GetArgumentList()->GetBool(0);
         found->second->inputFrame = frame->GetIdentifier().ToString();
-        found->second->inputControl = message->GetArgumentList()->GetBool(0);
+        found->second->inputControl = editable;
+        if (!editable) cancelImeComposition(found->second, true);
       }
       return true;
     }
@@ -571,6 +617,7 @@ class SettingsTestObserver final : public CefDevToolsMessageObserver {
 };
 
 NSEvent* routeKeyEvent(NSEvent* event) {
+  if (forwardingImeKey) return event;
   // Observe release even when Emacs owns focus.  Only a scroll command chosen
   // by the Lisp keymap can arm continuous scrolling in Emacs command mode.
   if (event.type == NSEventTypeKeyUp) {
@@ -585,12 +632,111 @@ NSEvent* routeKeyEvent(NSEvent* event) {
   }
   if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown ||
       event.type == NSEventTypeScrollWheel || event.type == NSEventTypeFlagsChanged) {
-    for (const auto& item : pages) stopScroll(item.second);
+    for (const auto& item : pages) {
+      stopScroll(item.second);
+      if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown) {
+        if (item.second->imeComposing) cancelImeComposition(item.second, true);
+      }
+    }
+    if (event.type == NSEventTypeFlagsChanged) {
+      const auto flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+      const bool onlyShift = (flags & NSEventModifierFlagShift) &&
+        !(flags & (NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand));
+      for (const auto& item : pages) {
+        const auto& page = item.second;
+        if (page->closing || page->container.hidden || event.window != page->container.window ||
+            !ownsFocus(page) || !page->imeEnabled ||
+            (!inEditableField(page) && !page->imeComposing)) {
+          page->imeShiftTapCandidate = false;
+          continue;
+        }
+        // KeyCode 56 is macOS Left Shift (kVK_Shift).
+        if (event.keyCode == 56) {
+          if (onlyShift) {
+            page->imeShiftTapCandidate = true;
+          } else if (!(flags & NSEventModifierFlagShift) && page->imeShiftTapCandidate) {
+            page->imeShiftTapCandidate = false;
+            const uint64_t seq = ++page->imeSeq;
+            NSDictionary* payload = @{@"seq": @(seq)};
+            NSData* data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            emit(page->id, @"ime-inline-ascii",
+                 [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+            ChromelHostWakeup::wakeNow();
+          } else {
+            page->imeShiftTapCandidate = false;
+          }
+        } else {
+          page->imeShiftTapCandidate = false;
+        }
+      }
+    }
     return event;
   }
   if (event.type != NSEventTypeKeyDown) return event;
+  for (const auto& item : pages) item.second->imeShiftTapCandidate = false;
   const auto flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
   NSString* key = event.charactersIgnoringModifiers.lowercaseString;
+  std::shared_ptr<Page> imePage;
+  for (const auto& item : pages) {
+    const auto& page = item.second;
+    if (!page->closing && !page->container.hidden &&
+        event.window == page->container.window && ownsFocus(page)) {
+      imePage = page;
+      break;
+    }
+  }
+  if (imePage) {
+    // Control-\ toggles Emacs IME while keeping keyboard focus inside the page.
+    const bool imeToggle = (flags & NSEventModifierFlagControl) &&
+      !(flags & (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagShift)) &&
+      (event.keyCode == 42 || [key isEqualToString:@"\\"]);
+    if (imeToggle) {
+      emit(imePage->id, @"ime-toggle");
+      ChromelHostWakeup::wakeNow();
+      return nil;
+    }
+    if (imePage->imeEnabled) {
+      const bool composingOrPending = imePage->imeComposing || (imePage->imeSeq > imePage->imeAckSeq);
+      if (composingOrPending || inEditableField(imePage)) {
+        const bool hasCmd = (flags & NSEventModifierFlagCommand) != 0;
+        const bool hasOpt = (flags & NSEventModifierFlagOption) != 0;
+        const bool hasCtrl = (flags & NSEventModifierFlagControl) != 0;
+        const bool hasShift = (flags & NSEventModifierFlagShift) != 0;
+        if (!hasCmd && !hasOpt) {
+          NSString* chars = event.characters ?: @"";
+          const uint32_t ch = chars.length == 1 ? [chars characterAtIndex:0] : 0;
+          const bool printableNonSpace = !hasCtrl && ch >= 0x21 && ch <= 0x7e;
+          const bool isSpace = !hasCtrl && (event.keyCode == 49 || ch == 0x20);
+          const bool isNavOrEdit = !hasCtrl && (
+            event.keyCode == 51 || event.keyCode == 36 || event.keyCode == 76 ||
+            event.keyCode == 48 || event.keyCode == 53 || event.keyCode == 117 ||
+            event.keyCode == 115 || event.keyCode == 119 || event.keyCode == 116 ||
+            event.keyCode == 121 || event.keyCode == 123 || event.keyCode == 124 ||
+            event.keyCode == 125 || event.keyCode == 126);
+          const bool isRimeCtrl = hasCtrl && !hasShift &&
+            [@[@"f", @"b", @"n", @"p", @"g"] containsObject:key];
+          if (printableNonSpace || (composingOrPending && (isSpace || isNavOrEdit || isRimeCtrl))) {
+            const uint64_t seq = ++imePage->imeSeq;
+            NSDictionary* payload = @{
+              @"seq": @(seq),
+              @"keyCode": @(event.keyCode),
+              @"modifiers": @(static_cast<unsigned long long>(flags)),
+              @"text": chars,
+              @"unmodified": event.charactersIgnoringModifiers ?: @"",
+              @"shift": @(hasShift),
+              @"control": @(hasCtrl),
+              @"meta": @(hasOpt),
+            };
+            NSData* data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            emit(imePage->id, @"ime-key",
+                 [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+            ChromelHostWakeup::wakeNow();
+            return nil;
+          }
+        }
+      }
+    }
+  }
   const bool plainScroll = !(flags & (NSEventModifierFlagControl | NSEventModifierFlagOption |
                                       NSEventModifierFlagCommand | NSEventModifierFlagShift)) &&
     ([key isEqualToString:@"j"] || [key isEqualToString:@"k"]);
@@ -938,6 +1084,66 @@ void command(int id, const std::string& action, const std::string& argument) {
     if (page->selected && !selected) stopScroll(page);
     page->selected = selected;
   }
+  else if (action == "ime-enabled") {
+    const bool enabled = argument == "1";
+    page->imeEnabled = enabled;
+    if (!enabled) cancelImeComposition(page, false);
+  }
+  else if (action == "ime-state") {
+    NSData* data = [ns(argument) dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary* state = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![state isKindOfClass:NSDictionary.class] ||
+        ![state[@"composing"] isKindOfClass:NSNumber.class] ||
+        ![state[@"ack"] isKindOfClass:NSNumber.class])
+      throw std::runtime_error("Invalid IME state");
+    page->imeComposing = [state[@"composing"] boolValue];
+    const uint64_t ack = [state[@"ack"] unsignedLongLongValue];
+    if (ack > page->imeAckSeq) page->imeAckSeq = ack;
+  }
+  else if (action == "ime-preedit") {
+    if (auto client = imeClient(page)) {
+      if (argument.empty()) {
+        clearImeMarkedText(page);
+      } else {
+        NSString* text = ns(argument);
+        [client setMarkedText:text selectedRange:NSMakeRange(text.length, 0)
+             replacementRange:NSMakeRange(NSNotFound, 0)];
+      }
+    }
+  }
+  else if (action == "ime-commit") {
+    NSString* text = ns(argument);
+    if (auto client = imeClient(page)) {
+      [client insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+    } else if (browser) {
+      auto params = CefDictionaryValue::Create();
+      params->SetString("text", argument);
+      browser->GetHost()->ExecuteDevToolsMethod(0, "Input.insertText", params);
+    }
+  }
+  else if (action == "ime-forward-key") {
+    NSData* data = [ns(argument) dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary* req = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![req isKindOfClass:NSDictionary.class] ||
+        ![req[@"keyCode"] isKindOfClass:NSNumber.class] ||
+        ![req[@"modifiers"] isKindOfClass:NSNumber.class] ||
+        ![req[@"text"] isKindOfClass:NSString.class] ||
+        ![req[@"unmodified"] isKindOfClass:NSString.class])
+      throw std::runtime_error("Invalid IME key forward request");
+    if (ownsFocus(page) && page->container.window) {
+      const unsigned short code = [req[@"keyCode"] unsignedShortValue];
+      const NSEventModifierFlags mods = static_cast<NSEventModifierFlags>([req[@"modifiers"] unsignedLongLongValue]);
+      NSString* chars = req[@"text"];
+      NSString* unmod = req[@"unmodified"];
+      ScopedForwardImeKey guard;
+      for (auto type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
+        NSEvent* event = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:mods
+          timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:page->container.window.windowNumber
+          context:nil characters:chars charactersIgnoringModifiers:unmod isARepeat:NO keyCode:code];
+        [NSApp sendEvent:event];
+      }
+    }
+  }
   else if (action == "focus") browser->GetHost()->SetFocus(true);
   else if (action == "unfocus") unfocus(page);
   else if (action == "focus-parent") {
@@ -1038,6 +1244,26 @@ void command(int id, const std::string& action, const std::string& argument) {
     [NSApp activateIgnoringOtherApps:YES];
     browser->GetHost()->SetFocus(true);
   }
+  else if (action == "test-ime-key" && testMode) {
+    NSData* data = [ns(argument) dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary* req = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![req isKindOfClass:NSDictionary.class] ||
+        ![req[@"keyCode"] isKindOfClass:NSNumber.class] ||
+        ![req[@"modifiers"] isKindOfClass:NSNumber.class] ||
+        ![req[@"text"] isKindOfClass:NSString.class] ||
+        ![req[@"unmodified"] isKindOfClass:NSString.class])
+      throw std::runtime_error("Invalid test IME key");
+    const unsigned short code = [req[@"keyCode"] unsignedShortValue];
+    const NSEventModifierFlags mods = static_cast<NSEventModifierFlags>([req[@"modifiers"] unsignedLongLongValue]);
+    NSString* chars = req[@"text"];
+    NSString* unmod = req[@"unmodified"];
+    for (auto type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
+      NSEvent* event = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:mods
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:page->container.window.windowNumber
+        context:nil characters:chars charactersIgnoringModifiers:unmod isARepeat:NO keyCode:code];
+      [NSApp sendEvent:event];
+    }
+  }
   else if (action == "test-key" && testMode) {
     NSDictionary* codes = @{@"j": @38, @"k": @40, @"escape": @53,
                             @"s-c": @8, @"s-v": @9, @"s-x": @7, @"s-a": @0,
@@ -1117,6 +1343,8 @@ std::string inspect(int id) {
     @"width": @(rect.size.width), @"height": @(rect.size.height),
     @"window": @(page->container.window.windowNumber),
     @"hidden": @(page->container.hidden), @"focused": @(ownsFocus(page)),
+    @"inputControl": @(inEditableField(page)),
+    @"imeEnabled": @(page->imeEnabled), @"imeComposing": @(page->imeComposing),
     @"focusedFrameName": focusedFrame ? ns(focusedFrame->GetName().ToString()) : @"",
     @"hostClass": NSStringFromClass(host.class) ?: @"detached"};
   NSData* data = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];

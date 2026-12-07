@@ -88,6 +88,16 @@ By default this is nil because Chromel shows the browser tab line instead
 (declare-function chromel-tab-line-select-index "chromel-tab-line" (index))
 (declare-function chromel-tab-line-toggle "chromel-tab-line" ())
 (declare-function chromel-tab-line--apply-all-buffers "chromel-tab-line" ())
+(declare-function chromel-ime-setup-buffer "chromel-ime" ())
+(declare-function chromel-ime-teardown-buffer "chromel-ime" ())
+(declare-function chromel-ime-toggle "chromel-ime" ())
+(declare-function chromel-ime-any-enabled-p "chromel-ime" ())
+(declare-function chromel-ime--sync-native "chromel-ime" (&optional force))
+(declare-function chromel-ime--handle-key "chromel-ime" (payload))
+(declare-function chromel-ime--handle-inline-ascii "chromel-ime" (payload))
+(declare-function chromel-ime--handle-cancel "chromel-ime" ())
+(declare-function chromel-ime--apply-all-buffers "chromel-ime" ())
+(defvar chromel-ime-tick-interval)
 
 (declare-function chromel--native-init "chromel-module" (bundle profile &optional debugging-port))
 (declare-function chromel--native-bind "chromel-module" (title))
@@ -103,6 +113,7 @@ By default this is nil because Chromel shows the browser tab line instead
 
 (defvar chromel--initialized nil)
 (defvar chromel--timer nil)
+(defvar chromel--timer-interval nil)
 (defvar chromel--syncing nil)
 (defvar chromel--pages (make-hash-table :test #'eql))
 (defvar chromel--frames (make-hash-table :test #'eq :weakness 'key))
@@ -183,6 +194,25 @@ By default this is nil because Chromel shows the browser tab line instead
   (when (fboundp 'chromel-tab-line-refresh)
     (chromel-tab-line-refresh)))
 
+(defun chromel--desired-timer-interval ()
+  "Return the event pump timer interval in seconds."
+  (if (and (fboundp 'chromel-ime-any-enabled-p)
+           (chromel-ime-any-enabled-p)
+           (boundp 'chromel-ime-tick-interval)
+           (numberp chromel-ime-tick-interval)
+           (> chromel-ime-tick-interval 0))
+      chromel-ime-tick-interval
+    0.02))
+
+(defun chromel--update-timer-interval ()
+  "Adjust the running Chromel event pump timer interval if needed."
+  (when (timerp chromel--timer)
+    (let ((desired (chromel--desired-timer-interval)))
+      (unless (eql desired chromel--timer-interval)
+        (cancel-timer chromel--timer)
+        (setq chromel--timer-interval desired
+              chromel--timer (run-at-time desired desired #'chromel--tick))))))
+
 (defun chromel--start ()
   (chromel--session-load)
   (unless chromel--initialized
@@ -217,7 +247,8 @@ By default this is nil because Chromel shows the browser tab line instead
     (add-hook 'minibuffer-setup-hook #'chromel--release-focus)
     (add-hook 'delete-frame-functions #'chromel--frame-deleting)
     (add-hook 'kill-emacs-hook #'chromel--shutdown)
-    (setq chromel--timer (run-at-time 0 0.02 #'chromel--tick))))
+    (setq chromel--timer-interval (chromel--desired-timer-interval)
+          chromel--timer (run-at-time 0 chromel--timer-interval #'chromel--tick))))
 
 (defun chromel--frame-handle (frame)
   "Bind FRAME to an NSWindow without depending on private Emacs structs."
@@ -268,6 +299,8 @@ By default this is nil because Chromel shows the browser tab line instead
                  (unless (equal settings chromel--scroll-settings)
                    (chromel--native-command id "scroll-settings" (chromel--json (vconcat settings)))
                    (setq chromel--scroll-settings settings)))
+               (when (fboundp 'chromel-ime--sync-native)
+                 (chromel-ime--sync-native))
                ;; Cocoa may consume Escape before Emacs keymaps see it.  Tell
                ;; the native event router which buffer owns command input.
                (chromel--native-command id "selected"
@@ -323,6 +356,18 @@ By default this is nil because Chromel shows the browser tab line instead
           ("focus"
            (when (and (window-live-p chromel--window) (not (active-minibuffer-window)))
              (select-window chromel--window)))
+          ("ime-toggle"
+           (when (fboundp 'chromel-ime-toggle)
+             (chromel-ime-toggle)))
+          ("ime-key"
+           (when (fboundp 'chromel-ime--handle-key)
+             (chromel-ime--handle-key (json-parse-string value :object-type 'plist))))
+          ("ime-inline-ascii"
+           (when (fboundp 'chromel-ime--handle-inline-ascii)
+             (chromel-ime--handle-inline-ascii (json-parse-string value :object-type 'plist))))
+          ("ime-cancel"
+           (when (fboundp 'chromel-ime--handle-cancel)
+             (chromel-ime--handle-cancel)))
           ("scroll-key"
            (let ((request (json-parse-string value :object-type 'plist)))
              (chromel--scroll (plist-get request :steps) (plist-get request :frame))))
@@ -391,10 +436,14 @@ By default this is nil because Chromel shows the browser tab line instead
   "Resume the browser event pump after a reported error."
   (interactive)
   (unless chromel--initialized (user-error "Chromel has not started"))
-  (unless chromel--timer (setq chromel--timer (run-at-time 0 0.02 #'chromel--tick))))
+  (unless chromel--timer
+    (setq chromel--timer-interval (chromel--desired-timer-interval)
+          chromel--timer (run-at-time 0 chromel--timer-interval #'chromel--tick))))
 
 (defun chromel--kill-buffer ()
   (chromel--script-abort-buffer (current-buffer))
+  (when (fboundp 'chromel-ime-teardown-buffer)
+    (chromel-ime-teardown-buffer))
   (let* ((buffer (current-buffer))
          (index (cl-position buffer (chromel--buffers))))
     (when (and index (not chromel--session-inhibit) (not chromel--shutting-down)
@@ -489,7 +538,7 @@ By default this is nil because Chromel shows the browser tab line instead
                  ("u" . chromel-scroll-half-page-up) ("<" . chromel-scroll-to-top)
                  (">" . chromel-scroll-to-bottom) ("y" . chromel-copy-url)
                  ("f" . chromel-copy-link) ("m" . chromel-follow-multiple)
-                 ("h" . chromel-history) ("," . chromel-settings) ("P" . chromel-passwords) ("e" . chromel-extensions) ("s" . chromel-extension-store) ("S" . chromel-save-session) ("R" . chromel-restore-session) ("t" . chromel-tab-line-toggle)))
+                 ("h" . chromel-history) ("," . chromel-settings) ("P" . chromel-passwords) ("e" . chromel-extensions) ("s" . chromel-extension-store) ("S" . chromel-save-session) ("R" . chromel-restore-session) ("t" . chromel-tab-line-toggle) ("i" . chromel-ime-toggle)))
   (define-key chromel-actions-map (kbd (car entry)) (cdr entry)))
 (define-key chromel-mode-map (kbd "C-c w") chromel-actions-map)
 
@@ -507,10 +556,13 @@ One native view can occupy only one Emacs window at a time."
   (chromel--setup-header-line)
   (when (fboundp 'chromel-tab-line-setup-buffer)
     (chromel-tab-line-setup-buffer))
+  (when (fboundp 'chromel-ime-setup-buffer)
+    (chromel-ime-setup-buffer))
   (setq-local mode-line-process '(:eval (concat " " chromel--status chromel--find-status)))
   (add-hook 'kill-buffer-hook #'chromel--kill-buffer nil t)
   (add-hook 'change-major-mode-hook #'chromel--kill-buffer nil t)
   (add-hook 'change-major-mode-hook #'chromel-tab-line-teardown-buffer nil t)
+  (add-hook 'change-major-mode-hook #'chromel-ime-teardown-buffer nil t)
   (let ((inhibit-read-only t))
     (insert "This browser view is displayed in one Emacs window at a time.\n"
             "Select this window to move the view here.\n\n"
@@ -1352,10 +1404,13 @@ Only that page creates a browser; other pages load when first selected."
 
 (unless (require 'chromel-tab-line nil t)
   (load (expand-file-name "chromel-tab-line" chromel--directory) nil t))
+(unless (require 'chromel-ime nil t)
+  (load (expand-file-name "chromel-ime" chromel--directory) nil t))
 
-;; Refresh existing browser headers and tab lines when this file is loaded again.
+;; Refresh existing browser headers, tab lines and IME hooks on reload.
 (chromel--apply-all-headers)
 (chromel-tab-line--apply-all-buffers)
+(chromel-ime--apply-all-buffers)
 
 (when (chromel--buffers)
   (setq chromel--tabs (chromel--buffers))

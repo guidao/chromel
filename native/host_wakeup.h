@@ -37,14 +37,13 @@ class ChromelHostWakeup {
     [timer_ invalidate];
     timer_ = [NSTimer timerWithTimeInterval:0.01 repeats:NO block:^(NSTimer*) {
       timer_ = nil;
-      wake();
+      wakeNow();
     }];
     // Run after button/menu tracking; never start a nested event loop.
     [NSRunLoop.mainRunLoop addTimer:timer_ forMode:NSDefaultRunLoopMode];
   }
 
- private:
-  static void wake() {
+  static void wakeNow() {
     Class frameClass = NSClassFromString(@"EmacsWindow");
     for (NSWindow* window in NSApp.windows) {
       if (![window isKindOfClass:frameClass] || window.windowNumber <= 0) continue;
@@ -57,6 +56,8 @@ class ChromelHostWakeup {
       return;
     }
   }
+
+ private:
   __strong id observer_ = nil;
   __strong NSTimer* timer_ = nil;
 };
