@@ -108,11 +108,13 @@ EMACS_INCLUDE_DIR=/path/to/emacs/include ./scripts/build.sh
 | `C-u C-c C-j` / `M-x chromel-follow-new-buffer` | 提示选择后在前台打开链接 |
 | `p` / `P` | 把最新复制的文本作为地址或搜索词，在当前 / 新页面打开 |
 | `t` | 新建页面，打开 `chromel-home-url`，保留 Emacs 命令焦点 |
-| `J` / `K` 或 `gT` / `gt` | 按标签顺序切换到上一个 / 下一个网页，首尾循环 |
+| `J` / `K`、`gT` / `gt` 或 `C-c [` / `C-c ]` | 按标签顺序切换到上一个 / 下一个网页，首尾循环 |
+| `C-c 1` .. `C-c 9` | 直接切换到第 1..9 个标签页 |
 | `T` | 按标题或地址补全选择网页 buffer |
 | `^` | 返回最近访问的另一个网页 buffer |
 | `x` | 关闭当前网页，并切到下一个网页；最后一个关闭后返回普通 buffer |
 | `X` | 恢复最近关闭的网页，放回关闭时的标签位置并选中 |
+| `C-c w t` / `M-x chromel-tab-line-toggle` | 开关浏览器顶部标签栏 |
 | `C-c w R` / `M-x chromel-restore-session` | 恢复上一次运行保存的会话 |
 | `C-c w S` / `M-x chromel-save-session` | 立即保存当前会话 |
 | `i` / `RET` / `C-c C-i` | 聚焦网页 |
@@ -127,6 +129,8 @@ EMACS_INCLUDE_DIR=/path/to/emacs/include ./scripts/build.sh
 | `C-c w P` / `M-x chromel-passwords` | 打开 Chromium 密码管理页 |
 | `C-c w e` / `M-x chromel-extensions` | 管理扩展：启停、权限、选项和卸载 |
 | `C-c w s` / `M-x chromel-extension-store` | 打开 Chrome Web Store 安装扩展 |
+
+浏览器 buffer 顶部默认显示圆角 SVG 标签栏（终端下自动回退为简洁文本标签），隐藏原有的 URL 地址栏；鼠标悬停标签可查看完整地址与加载状态，支持点击切换、中键或 `×` 关闭、`+` 新建及溢出左右滚动。可通过 `chromel-tab-line-style`（`pill` / `flat`）、`chromel-tab-line-enable` 与 `chromel-show-header-line` 自定义外观。
 
 页面切换包含已加载网页和等待加载的会话标签；`gt` / `gT` 的顺序不随最近访问顺序改变。`t`、`O` 和切换页面命令在当前 Emacs 窗口显示目标页面并保留命令焦点。`o` / `O` 使用 Emacs minibuffer 和历史 URL 补全，尚未实现 Vimium 的书签混合搜索。`p` / `P` 与 Emacs 的 yank 一样，通过 `current-kill` 遵循个人剪贴板设置。
 

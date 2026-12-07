@@ -71,7 +71,23 @@ Held j/k use `chromel-scroll-speed` after the initial step."
 (defcustom chromel-scroll-speed 900
   "Continuous j/k scrolling speed in CSS pixels per second."
   :type 'natnum)
+(defcustom chromel-show-header-line nil
+  "When non-nil, display the URL header line in browser buffers.
+By default this is nil because Chromel shows the browser tab line instead
+\(with full page URLs in tab hover tooltips)."
+  :type 'boolean
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'chromel--apply-all-headers)
+           (chromel--apply-all-headers))))
 (defvar-local chromel--scroll-settings nil)
+
+(declare-function chromel-tab-line-setup-buffer "chromel-tab-line" ())
+(declare-function chromel-tab-line-teardown-buffer "chromel-tab-line" ())
+(declare-function chromel-tab-line-refresh "chromel-tab-line" ())
+(declare-function chromel-tab-line-select-index "chromel-tab-line" (index))
+(declare-function chromel-tab-line-toggle "chromel-tab-line" ())
+(declare-function chromel-tab-line--apply-all-buffers "chromel-tab-line" ())
 
 (declare-function chromel--native-init "chromel-module" (bundle profile &optional debugging-port))
 (declare-function chromel--native-bind "chromel-module" (title))
@@ -147,6 +163,26 @@ Held j/k use `chromel-scroll-speed` after the initial step."
 
 (defconst chromel--header-line-format '(:eval (concat " " (chromel--header-url chromel--url))))
 
+(defun chromel--setup-header-line ()
+  "Configure or hide the URL header line in the current browser buffer."
+  (setq-local header-line-format
+              (when chromel-show-header-line
+                chromel--header-line-format)))
+
+(defun chromel--apply-all-headers ()
+  "Apply `chromel-show-header-line' to all live Chromel buffers."
+  (dolist (buffer (buffer-list))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (when (derived-mode-p 'chromel-mode)
+          (chromel--setup-header-line)))))
+  (force-mode-line-update t))
+
+(defun chromel--refresh-tab-line ()
+  "Refresh the Chromel tab line when loaded."
+  (when (fboundp 'chromel-tab-line-refresh)
+    (chromel-tab-line-refresh)))
+
 (defun chromel--start ()
   (chromel--session-load)
   (unless chromel--initialized
@@ -217,6 +253,7 @@ Held j/k use `chromel-scroll-speed` after the initial step."
               (error
                (setq chromel--activation-error (error-message-string err)
                      chromel--status "Load failed; r to retry")
+               (chromel--refresh-tab-line)
                (message "Chromel: %s" chromel--activation-error)))))
         (unless (eq selected chromel--last-selected-tab)
           (setq chromel--last-selected-tab selected)
@@ -331,6 +368,8 @@ Held j/k use `chromel-scroll-speed` after the initial step."
            (setq chromel--id nil chromel--status "Closed")
            (chromel--kill-buffer)))
         (when (member type '("title" "url")) (chromel--session-changed))
+        (when (member type '("title" "url" "loading" "loaded" "error" "closed"))
+          (chromel--refresh-tab-line))
         (force-mode-line-update)))))
 
 (defun chromel--tick ()
@@ -367,7 +406,8 @@ Held j/k use `chromel-scroll-speed` after the initial step."
       (remhash chromel--id chromel--pages))
     (setq chromel--id nil chromel--pending nil
           chromel--tabs (delq buffer chromel--tabs))
-    (when index (chromel--session-changed))))
+    (when index (chromel--session-changed))
+    (chromel--refresh-tab-line)))
 
 (defun chromel--shutdown ()
   ;; Save before native shutdown or buffer teardown can discard tab state.
@@ -422,8 +462,15 @@ Held j/k use `chromel-scroll-speed` after the initial step."
                  ("C-c C-f" . chromel-forward) ("C-c C-j" . chromel-follow)
                  ("C-c C-o" . chromel-open-url) ("C-c C-r" . chromel-reload)
                  ("C-c C-i" . chromel-focus) ("C-c C-d" . chromel-devtools)
-                 ("C-c C-p" . chromel-focus-parent-frame)))
+                 ("C-c C-p" . chromel-focus-parent-frame)
+                 ("C-c [" . chromel-previous-tab) ("C-c ]" . chromel-next-tab)))
   (define-key chromel-mode-map (kbd (car entry)) (cdr entry)))
+(dotimes (i 9)
+  (let ((index (1+ i)))
+    (define-key chromel-mode-map (kbd (format "C-c %d" index))
+      (lambda ()
+        (interactive)
+        (chromel-tab-line-select-index index)))))
 
 ;; Motion leaves other browser keys to the major mode.  Only adapt the two
 ;; movement commands commonly configured in Meow; keep SPC/keypad untouched.
@@ -442,7 +489,7 @@ Held j/k use `chromel-scroll-speed` after the initial step."
                  ("u" . chromel-scroll-half-page-up) ("<" . chromel-scroll-to-top)
                  (">" . chromel-scroll-to-bottom) ("y" . chromel-copy-url)
                  ("f" . chromel-copy-link) ("m" . chromel-follow-multiple)
-                 ("h" . chromel-history) ("," . chromel-settings) ("P" . chromel-passwords) ("e" . chromel-extensions) ("s" . chromel-extension-store) ("S" . chromel-save-session) ("R" . chromel-restore-session)))
+                 ("h" . chromel-history) ("," . chromel-settings) ("P" . chromel-passwords) ("e" . chromel-extensions) ("s" . chromel-extension-store) ("S" . chromel-save-session) ("R" . chromel-restore-session) ("t" . chromel-tab-line-toggle)))
   (define-key chromel-actions-map (kbd (car entry)) (cdr entry)))
 (define-key chromel-mode-map (kbd "C-c w") chromel-actions-map)
 
@@ -457,10 +504,13 @@ One native view can occupy only one Emacs window at a time."
   (define-key key-translation-map [escape] (kbd "C-g"))
   (setq-local cursor-type nil)
   (setq-local truncate-lines t)
-  (setq-local header-line-format chromel--header-line-format)
+  (chromel--setup-header-line)
+  (when (fboundp 'chromel-tab-line-setup-buffer)
+    (chromel-tab-line-setup-buffer))
   (setq-local mode-line-process '(:eval (concat " " chromel--status chromel--find-status)))
   (add-hook 'kill-buffer-hook #'chromel--kill-buffer nil t)
   (add-hook 'change-major-mode-hook #'chromel--kill-buffer nil t)
+  (add-hook 'change-major-mode-hook #'chromel-tab-line-teardown-buffer nil t)
   (let ((inhibit-read-only t))
     (insert "This browser view is displayed in one Emacs window at a time.\n"
             "Select this window to move the view here.\n\n"
@@ -479,6 +529,7 @@ One native view can occupy only one Emacs window at a time."
       (setq chromel--url url chromel--title title chromel--pending t chromel--status "Not loaded")
       (rename-buffer (format "*chromel: %s*" (truncate-string-to-width title 60)) t))
     (setq chromel--tabs (append (seq-take tabs index) (list buffer) (nthcdr index tabs)))
+    (chromel--refresh-tab-line)
     buffer))
 
 (defun chromel--ensure-browser ()
@@ -491,7 +542,8 @@ One native view can occupy only one Emacs window at a time."
                                     (if window (window-frame window) (selected-frame)))
                                   chromel--url)))
       (setq chromel--id id chromel--pending nil chromel--activation-error nil chromel--status "Loading")
-      (puthash id (current-buffer) chromel--pages))))
+      (puthash id (current-buffer) chromel--pages)
+      (chromel--refresh-tab-line))))
 
 ;;;###autoload
 (defun chromel-settings (&optional url)
@@ -604,11 +656,13 @@ Management and Chrome Web Store URLs open a separate window and return nil."
   (unless (memq buffer (chromel--buffers)) (user-error "Browser buffer is no longer live"))
   (chromel--release-focus)
   (switch-to-buffer buffer)
+  (set-window-parameter nil 'chromel-tab-line-manual-scroll nil)
   (chromel--ensure-browser)
   (chromel--sync)
   (chromel--command "unfocus")
   (setq chromel--last-selected-tab buffer)
-  (chromel--session-changed))
+  (chromel--session-changed)
+  (chromel--refresh-tab-line))
 
 (defun chromel-open-new-url (url)
   "Open URL in a new selected browser buffer, retaining command focus."
@@ -948,6 +1002,7 @@ leave the source selected.  C-g cancels."
   (chromel--command "find-stop")
   (setq chromel--find-token nil chromel--find-reply nil chromel--find-active nil
         chromel--find-status "")
+  (chromel--refresh-tab-line)
   (force-mode-line-update))
 
 (defun chromel--find-run (text forward next)
@@ -968,6 +1023,7 @@ leave the source selected.  C-g cancels."
           (unless chromel--find-reply (user-error "Page search timed out; try again"))
           (setq chromel--find-text text chromel--find-active t complete t
                 chromel--find-status (format "  Find %d/%d" chromel--find-ordinal chromel--find-count))
+          (chromel--refresh-tab-line)
           (force-mode-line-update)
           (message "%s: %d/%d%s" text chromel--find-ordinal chromel--find-count
                    (if (zerop chromel--find-count) " (no matches)" "")))
@@ -1294,12 +1350,12 @@ Only that page creates a browser; other pages load when first selected."
                      (if chromel--initialized (chromel--native-info) "Not initialized")))
       (when page-info (princ (concat "\nCurrent view: " page-info "\n"))))))
 
-;; Refresh existing browser headers when this file is loaded again.
-(dolist (buffer (buffer-list))
-  (with-current-buffer buffer
-    (when (derived-mode-p 'chromel-mode)
-      (setq-local header-line-format chromel--header-line-format))))
-(force-mode-line-update t)
+(unless (require 'chromel-tab-line nil t)
+  (load (expand-file-name "chromel-tab-line" chromel--directory) nil t))
+
+;; Refresh existing browser headers and tab lines when this file is loaded again.
+(chromel--apply-all-headers)
+(chromel-tab-line--apply-all-buffers)
 
 (when (chromel--buffers)
   (setq chromel--tabs (chromel--buffers))
