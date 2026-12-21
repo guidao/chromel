@@ -111,6 +111,11 @@ By default this is nil because Chromel shows the browser tab line instead
 (declare-function chromel--native-info "chromel-module" ())
 (declare-function chromel--native-inspect "chromel-module" (id))
 
+(defcustom chromel-after-load-hook nil
+  "Hook run in a Chromel buffer after a page finishes loading."
+  :type 'hook
+  :group 'chromel)
+
 (defvar chromel--initialized nil)
 (defvar chromel--timer nil)
 (defvar chromel--timer-interval nil)
@@ -351,7 +356,9 @@ By default this is nil because Chromel shows the browser tab line instead
              (setq chromel--find-active nil chromel--find-status ""))
            (setq chromel--url value))
           ("loading" (setq chromel--status (if (equal value "1") "Loading" "")))
-          ("loaded" (chromel--history-record chromel--url chromel--title))
+          ("loaded"
+           (chromel--history-record chromel--url chromel--title)
+           (run-hooks 'chromel-after-load-hook))
           ("error" (setq chromel--status value))
           ("focus"
            (when (and (window-live-p chromel--window) (not (active-minibuffer-window)))
